@@ -11,6 +11,7 @@ This module provides centralized logging configuration with support for:
 """
 
 import logging
+import os
 import sys
 from contextvars import ContextVar
 from logging.handlers import TimedRotatingFileHandler
@@ -41,6 +42,8 @@ class AdminStatsAccessFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
         if "/admin/api/stats" in msg or "/admin/api/usage" in msg:
+            return False
+        if "/admin/api/activity" in msg:
             return False
         if "/admin/api/login" in msg:
             return False
@@ -223,6 +226,37 @@ class RequestLogContext:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         _request_id.set(self.previous_id)
+
+
+def is_console_handler(handler: logging.Handler) -> bool:
+    # FileHandler is a StreamHandler subclass.
+    return isinstance(handler, logging.StreamHandler) and not isinstance(
+        handler, logging.FileHandler
+    )
+
+
+def console_log_level(level: int) -> int:
+    # Supervised stdout/stderr goes to a file that never rotates.
+    # server.log already has every record, so keep only warnings there.
+    if os.environ.get("OMLX_SUPERVISED"):
+        return max(level, logging.WARNING)
+    return level
+
+
+def discard_unwatched_output() -> None:
+    """Send stdout and stderr to /dev/null unless they are a terminal.
+
+    Supervisors such as the macOS app and launchd write them to a file. This
+    works on the file descriptors, so native code and child processes that
+    inherit them are covered too.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    for fd in (1, 2):
+        if not os.isatty(fd):
+            os.dup2(devnull, fd)
+    os.close(devnull)
 
 
 def configure_file_logging(

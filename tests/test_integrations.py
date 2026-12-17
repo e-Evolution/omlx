@@ -3,6 +3,7 @@
 import json
 import os
 import plistlib
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -137,8 +138,8 @@ def codex_probe():
         yield probe
 
 
-def write_fake_codex(path: Path, body: str) -> str:
-    path.write_text(f"#!{sys.executable}\n{body}")
+def write_fake_codex(path: Path, body: str, interpreter: str = sys.executable) -> str:
+    path.write_text(f"#!{interpreter}\n{body}")
     path.chmod(0o755)
     return str(path)
 
@@ -235,13 +236,13 @@ class TestCodexIntegration:
     def test_capture_kills_the_whole_codex_process_group(self, tmp_path):
         pid_file = tmp_path / "child.pid"
         # Like the npm shim: a parent that never posts, with a native child.
+        # A shell script rather than a Python one: the probe's 1 s timeout would
+        # otherwise race the interpreter's start-up on a loaded runner, and the
+        # pid file would never be written.
         codex_bin = write_fake_codex(
             tmp_path / "codex",
-            "import subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c',"
-            " 'import time; time.sleep(60)'])\n"
-            f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-            "time.sleep(60)\n",
+            f"sleep 60 &\necho $! > {shlex.quote(str(pid_file))}\nsleep 60\n",
+            interpreter="/bin/sh",
         )
 
         with patch("omlx.integrations.codex._PROBE_TIMEOUT_SECONDS", 1.0):
@@ -309,6 +310,7 @@ class TestCodexIntegration:
             "PYTHONHOME": "/bundle/python",
             "PYTHONPATH": "/bundle/lib",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
         }
         with (
             patch("omlx.integrations.codex.write_codex_config") as writer,
@@ -341,6 +343,7 @@ class TestCodexIntegration:
         assert "PYTHONHOME" not in captured["env"]
         assert "PYTHONPATH" not in captured["env"]
         assert "PYTHONDONTWRITEBYTECODE" not in captured["env"]
+        assert "PYTHONNOUSERSITE" not in captured["env"]
         writer.assert_not_called()
 
 
@@ -1686,6 +1689,7 @@ class TestClaudeCodeIntegration:
         assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "qwen3.5"
         assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "131072"
         assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "131072"
+        assert env["CLAUDE_CODE_AUTO_MODE_SERVER"] == "0"
         # Bundled-python vars must be stripped so claude code subprocess hooks
         # don't inherit our cpython-3.11 stack.
         assert "PYTHONHOME" not in env
@@ -1733,6 +1737,18 @@ class TestClaudeCodeIntegration:
         assert "unavailable" in output
         assert "Cannot select small-model" in output
 
+    def test_select_model_eof_exits_with_error(self):
+        cc = ClaudeCodeIntegration()
+
+        with (
+            patch("omlx.integrations.base.sys.stdout.isatty", return_value=False),
+            patch("builtins.input", side_effect=[EOFError, AssertionError]),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cc.select_model([{"id": "model-a"}, {"id": "model-b"}])
+
+        assert exc_info.value.code == 1
+
     def test_launch_rejects_max_context_tokens_below_48k(self, capsys):
         cc = ClaudeCodeIntegration()
 
@@ -1775,7 +1791,7 @@ class TestClaudeCodeIntegration:
             )
 
         env = captured["env"]
-        assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "49152"
+        assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
         assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "49152"
 
     def test_launch_sets_max_context_tokens_64k(self):
@@ -1802,7 +1818,7 @@ class TestClaudeCodeIntegration:
             )
 
         env = captured["env"]
-        assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "65536"
+        assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
         assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
 
     def test_launch_sets_max_context_tokens_for_canonical_claude_alias(self):

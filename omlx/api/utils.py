@@ -9,16 +9,22 @@ import re
 from typing import Any, List
 
 from .openai_models import Message
+from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
 
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {
     "minimax_m3",
     "minimax_m3_vl",
+    "qwen4_moe",
+    "mimo_v2",
+    "mimo_v2_flash",
     # Inkling's chat template renders history reasoning_content back into
     # <|content_thinking|> blocks.
     "inkling",
     "inkling_mm_model",
+    "inkling2",
+    "inkling2_loop",
     # Muse Glimmer's chat template renders history reasoning_content into
     # <|start|>assistant to=self<|message|> blocks.
     "muse_glimmer",
@@ -27,6 +33,9 @@ _NATIVE_REASONING_MODEL_TYPES = {
     "k2_horizon",
     # GLM-5.3's chat template renders history reasoning_content into <think> blocks.
     "glm5_next",
+    # Hy4 templates apply their own native markers and history-retention policy.
+    "hy_v4_vl",
+    "hy_v4_flash",
 }
 
 
@@ -36,6 +45,8 @@ _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 def find_lone_surrogate(value: Any, path: str = "") -> str | None:
     """Return the path of the first string with an unpaired UTF-16 surrogate."""
     if isinstance(value, str):
+        if value.isascii():
+            return None
         return (path or "body") if _LONE_SURROGATE_RE.search(value) else None
     if isinstance(value, dict):
         for key, item in value.items():
@@ -92,13 +103,29 @@ def cache_reasoning_output(
     return bool(native_reasoning) or preserve_thinking is True
 
 
+_THINKING_OFF_EFFORTS = frozenset({"none", "off"})
+
+
 def merge_reasoning_effort_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any] | None,
     reasoning_effort: Any | None,
 ) -> dict[str, Any] | None:
-    """Forward an API reasoning effort without overriding explicit template kwargs."""
+    """Forward an API reasoning effort without overriding explicit template kwargs.
+
+    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
+    the template's off switch (``enable_thinking=False``). The effort is still
+    forwarded for templates that read it directly and ignore ``enable_thinking``.
+    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
+    kwargs still wins.
+    """
     merged = dict(chat_template_kwargs or {})
     if reasoning_effort is not None:
+        if (
+            isinstance(reasoning_effort, str)
+            and reasoning_effort.strip().lower() in _THINKING_OFF_EFFORTS
+            and "reasoning_effort" not in merged
+        ):
+            merged.setdefault("enable_thinking", False)
         merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 
@@ -122,13 +149,16 @@ def detect_and_strip_partial(messages: list[dict]) -> bool:
     Returns:
         True if the final message is an assistant message with ``partial=True``.
     """
+    # Prompt-only VLM formats render each message to a plain string.
     is_partial = (
         bool(messages)
+        and isinstance(messages[-1], dict)
         and messages[-1].get("role") == "assistant"
         and messages[-1].get("partial", False)
     )
     for msg in messages:
-        msg.pop("partial", None)
+        if isinstance(msg, dict):
+            msg.pop("partial", None)
     return is_partial
 
 
@@ -262,9 +292,18 @@ def _extract_multimodal_content_list(content: list) -> list:
                         }
                     )
             elif item_type == "image":
-                # Anthropic format: convert to OpenAI image_url format
+                image_value = item.get("image")
                 source = item.get("source", {})
-                if source.get("type") == "base64":
+                if isinstance(image_value, str) and image_value:
+                    # Hugging Face / mlx-vlm format: {"type": "image", "image": url}
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": image_value},
+                        }
+                    )
+                elif source.get("type") == "base64":
+                    # Anthropic format: convert to OpenAI image_url format
                     media_type = source.get("media_type", "image/jpeg")
                     data = source.get("data", "")
                     parts.append(
@@ -303,6 +342,14 @@ def _extract_multimodal_content_list(content: list) -> list:
     return parts
 
 
+def _extract_media_parts(content: list) -> list:
+    return [
+        part
+        for part in _extract_multimodal_content_list(content)
+        if part["type"] != "text"
+    ]
+
+
 # Roles eligible for merging when consecutive.
 # System and tool messages are excluded: system messages have distinct semantics
 # (e.g., JSON schema instructions), and tool messages carry tool_call_id.
@@ -316,6 +363,16 @@ _MID_SYSTEM_USER_MARKER = "__OMLX_MID_SYSTEM_PROBE_USER__"
 _MID_SYSTEM_TOOL_MARKER = "__OMLX_MID_SYSTEM_PROBE_TOOL__"
 _MID_SYSTEM_MARKER = "__OMLX_MID_SYSTEM_PROBE_SYSTEM__"
 _MID_SYSTEM_ASSISTANT_MARKER = "__OMLX_MID_SYSTEM_PROBE_ASSISTANT__"
+_MID_SYSTEM_NEXT_USER_MARKER = "__OMLX_MID_SYSTEM_PROBE_NEXT_USER__"
+_MID_SYSTEM_PROBE_PLACEMENTS = frozenset(
+    {
+        ("user", "tail"),
+        ("user", "between"),
+        ("tool", "tail"),
+        ("tool", "between"),
+        ("assistant", "before_user"),
+    }
+)
 _MID_SYSTEM_PROBE_TOOL_CALL_ID = "omlx_mid_system_probe_call"
 _MID_SYSTEM_PROBE_TOOL = [
     {
@@ -451,9 +508,7 @@ def chat_template_preserves_mid_system(
     """
     if tokenizer is None or not hasattr(tokenizer, "apply_chat_template"):
         return False
-    if placement not in {"tail", "between"}:
-        return False
-    if preceding_role not in {"user", "tool"}:
+    if (preceding_role, placement) not in _MID_SYSTEM_PROBE_PLACEMENTS:
         return False
 
     explicit_capability = getattr(tokenizer, "_omlx_supports_mid_system_messages", None)
@@ -503,11 +558,18 @@ def chat_template_preserves_mid_system(
             ]
         )
         preceding_marker = _MID_SYSTEM_TOOL_MARKER
+    elif preceding_role == "assistant":
+        probe_messages.append(
+            {"role": "assistant", "content": _MID_SYSTEM_ASSISTANT_MARKER}
+        )
+        preceding_marker = _MID_SYSTEM_ASSISTANT_MARKER
     probe_messages.append({"role": "system", "content": _MID_SYSTEM_MARKER})
     if placement == "between":
         probe_messages.append(
             {"role": "assistant", "content": _MID_SYSTEM_ASSISTANT_MARKER}
         )
+    elif placement == "before_user":
+        probe_messages.append({"role": "user", "content": _MID_SYSTEM_NEXT_USER_MARKER})
 
     try:
         rendered = _apply_mid_system_probe_template(
@@ -528,6 +590,10 @@ def chat_template_preserves_mid_system(
     supported = preceding_idx >= 0 and system_idx > preceding_idx
     if placement == "between":
         supported = supported and assistant_idx > system_idx
+    elif placement == "before_user":
+        supported = (
+            supported and rendered.find(_MID_SYSTEM_NEXT_USER_MARKER) > system_idx
+        )
 
     _MID_SYSTEM_PROBE_CACHE[cache_key] = supported
     return supported
@@ -595,6 +661,9 @@ def _mid_system_placement_kinds(
 
         prev_role = messages[start - 1].get("role") if start > 0 else None
         next_role = messages[i].get("role") if i < len(messages) else None
+        if prev_role == "assistant" and next_role == "user":
+            placements.add((prev_role, "before_user"))
+            continue
         if prev_role not in ("user", "tool"):
             return None
         if next_role is None:
@@ -1259,10 +1328,13 @@ def extract_multimodal_content(
         List of message dicts. Messages with images have content as list.
     """
     processed_messages = []
+    tool_media: list[dict] = []
 
     for msg in messages:
         role = msg.role
         content = msg.content
+        if role != "tool":
+            _flush_pending_tool_images(processed_messages, tool_media)
 
         # Reconstruct reasoning (see extract_text_content).
         reasoning = getattr(msg, "reasoning_content", None)
@@ -1279,6 +1351,7 @@ def extract_multimodal_content(
             # Convert list content to string if needed
             if isinstance(content, list):
                 tool_content = _extract_text_from_content_list(content)
+                tool_media += _extract_media_parts(content)
             else:
                 tool_content = content if content else ""
             if max_tool_result_tokens and tokenizer and tool_content:
@@ -1406,6 +1479,7 @@ def extract_multimodal_content(
         else:
             processed_messages.append({"role": role, "content": str(content), **_extra})
 
+    _flush_pending_tool_images(processed_messages, tool_media)
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)

@@ -9,6 +9,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from omlx.api.thinking import normalize_think_tags
+
 logger = logging.getLogger(__name__)
 
 # Token budget for thinking/reasoning models (industry reference: OpenCompass 8K~32K)
@@ -50,6 +52,8 @@ class BenchmarkResult:
     question_results: list[QuestionResult] = field(default_factory=list)
     category_scores: Optional[dict[str, float]] = None
     thinking_used: bool = False
+    # Per-question max_tokens under the final thinking mode.
+    max_tokens: int = 0
 
 
 class BaseBenchmark(ABC):
@@ -116,28 +120,58 @@ class BaseBenchmark(ABC):
     def _extract_mc_answer(response: str, valid_letters: list[str]) -> str:
         """Extract multiple choice answer from response.
 
-        Strategy:
-        1. Look for explicit "answer is X" / "answer: X" patterns (last match)
-        2. Fall back to last valid letter in response
-        3. Case-insensitive
-
         A letter written straight against Chinese, Japanese or Korean text
         ("答案是B", "정답은 B입니다") is used only when nothing else matched.
         """
-        response_upper = response.strip().upper()
-        pattern_letters = "".join(valid_letters)
+        stripped = response.strip()
+        if not stripped:
+            return ""
+        valid_upper = [letter.upper() for letter in valid_letters]
+        pattern_letters = "".join(re.escape(letter) for letter in valid_upper)
 
-        # 1. Look for "answer is X", "answer: X", "answer X" patterns — use LAST match
-        # response_upper is upper-cased, so the lower-case cue needs IGNORECASE.
+        boxed_matches = re.findall(
+            r"\\boxed\{\s*(?:\\text\{\s*)?[\(\[]*\s*(["
+            + pattern_letters
+            + r"])\s*[\)\]]*\s*\}?\s*\}",
+            stripped,
+        )
+        if boxed_matches:
+            return boxed_matches[-1].upper()
+
         answer_patterns = re.findall(
-            r"(?:answer\s*(?:is|:)\s*)([" + pattern_letters + r"])\b",
-            response_upper,
+            r"(?:answer\s*[*_`]*\s*(?:is|:)\s*[*_`(\[]*\s*)(["
+            + pattern_letters
+            + r"])(?![A-Za-z0-9])",
+            stripped,
             re.IGNORECASE,
         )
         if answer_patterns:
-            return answer_patterns[-1]
+            return answer_patterns[-1].upper()
 
-        # 2. Fall back to last valid letter with word boundary
+        first_line = stripped.splitlines()[0].strip()
+        leading_standalone = re.match(
+            r"^[*_`(\[]*\s*([" + pattern_letters + r"])\s*[*_`\)\].:]*$",
+            first_line,
+            re.IGNORECASE,
+        )
+        if leading_standalone:
+            return leading_standalone.group(1).upper()
+
+        leading_labeled = re.match(
+            r"^[*_`]*\(?([" + pattern_letters + r"])[*_`]*[.)][*_`]*\s+",
+            first_line,
+        )
+        if leading_labeled and not re.search(
+            r"\n\s*[*_`]*\(?[" + pattern_letters + r"][*_`]*[.)][*_`]*\s+",
+            stripped,
+        ):
+            return leading_labeled.group(1).upper()
+
+        upper_matches = re.findall(r"\b([" + pattern_letters + r"])\b", stripped)
+        if upper_matches:
+            return upper_matches[-1]
+
+        response_upper = stripped.upper()
         all_matches = re.findall(
             r"\b([" + pattern_letters + r"])\b",
             response_upper,
@@ -145,13 +179,9 @@ class BaseBenchmark(ABC):
         if all_matches:
             return all_matches[-1]
 
-        # 3. Check first character
-        if response.strip() and response.strip()[0].upper() in valid_letters:
-            return response.strip()[0].upper()
+        if stripped[0].upper() in valid_upper:
+            return stripped[0].upper()
 
-        # 4. \b treats Han, kana and Hangul as word characters, so step 2 never
-        # sees the letter in "答案是B", "正解はBです" or "정답은 B입니다".
-        # re.ASCII limits word characters to ASCII letters, digits and _.
         ascii_matches = re.findall(
             r"\b([" + pattern_letters + r"])\b",
             response_upper,
@@ -202,6 +232,7 @@ class BaseBenchmark(ABC):
     @staticmethod
     def _strip_think_tags(text: str) -> str:
         """Remove completed thinking spans from model output."""
+        text = normalize_think_tags(text)
         # Some chat templates open <think> in the prompt, so non-streaming
         # generation contains only ``reasoning</think>answer``.  Handle that
         # shape before the complete-block regex so reasoning drafts cannot
@@ -267,10 +298,31 @@ class BaseBenchmark(ABC):
             ),
         }
 
+    def _question_max_tokens(
+        self, engine: Any, enable_thinking: bool,
+        max_tokens_override: Optional[int] = None,
+    ) -> int:
+        # max_tokens is always benchmark-controlled - a model's small configured
+        # limit must not truncate long answers and corrupt scores.
+        max_tokens = self.get_max_tokens()
+        # Harmony models (gpt_oss) use analysis + final channels;
+        # analysis can consume the entire budget before final is emitted
+        if getattr(engine, "model_type", None) == "gpt_oss":
+            max_tokens = max(max_tokens * 4, 8192)
+        elif enable_thinking:
+            max_tokens = min(
+                max(max_tokens, THINKING_MIN_TOKENS), THINKING_MAX_TOKENS
+            )
+        # Floor applied last, so it can also lift the thinking cap.
+        if max_tokens_override is not None:
+            max_tokens = max(max_tokens, max_tokens_override)
+        return max_tokens
+
     async def _eval_single(
         self, engine: Any, item: dict, index: int,
         sampling_kwargs: Optional[dict] = None,
         enable_thinking: bool = False,
+        max_tokens_override: Optional[int] = None,
     ) -> tuple[int, dict, str, str, str, dict[str, Any]]:
         """Evaluate a single item.
 
@@ -282,26 +334,12 @@ class BaseBenchmark(ABC):
         messages = self.format_prompt(item)
         prompt_text = "\n".join(m.get("content", "") for m in messages)
         kwargs = dict(sampling_kwargs or {})
-        # max_tokens is always benchmark-controlled — a model's small configured
-        # limit must not truncate long answers and corrupt scores.
-        max_tokens = self.get_max_tokens()
-        # Harmony models (gpt_oss) use analysis + final channels;
-        # analysis can consume the entire budget before final is emitted
-        if getattr(engine, "model_type", None) == "gpt_oss":
-            max_tokens = max(max_tokens * 4, 8192)
-        elif enable_thinking:
-            max_tokens = min(
-                max(max_tokens, THINKING_MIN_TOKENS), THINKING_MAX_TOKENS
-            )
-        kwargs["max_tokens"] = max_tokens
-        # Greedy/neutral defaults keep scores reproducible. setdefault (not
-        # force-set) lets the caller's "model_settings" sampling profile supply
-        # its own temperature/penalties; the default profile passes none, so
-        # these fall through to deterministic values.
+        kwargs["max_tokens"] = self._question_max_tokens(
+            engine, enable_thinking, max_tokens_override
+        )
         kwargs.setdefault("temperature", 0.0)
         kwargs.setdefault("presence_penalty", 0.0)
         kwargs.setdefault("repetition_penalty", 1.0)
-        # Merge enable_thinking into any existing chat_template_kwargs
         ct_kwargs = kwargs.pop("chat_template_kwargs", {}) or {}
         ct_kwargs["enable_thinking"] = enable_thinking
         kwargs["chat_template_kwargs"] = ct_kwargs
@@ -334,7 +372,7 @@ class BaseBenchmark(ABC):
             return index, item, text, prompt_text, raw_text, diagnostics
         except Exception as e:
             logger.warning(f"Engine error on question {index}: {e}")
-            diagnostics = {}
+            diagnostics = {"finish_reason": "error"}
             if getattr(engine, "is_external_api", False):
                 diagnostics = {
                     "status": getattr(e, "status", "invalid_response"),
@@ -355,6 +393,7 @@ class BaseBenchmark(ABC):
         batch_size: int = 1,
         sampling_kwargs: Optional[dict] = None,
         enable_thinking: bool = False,
+        max_tokens_override: Optional[int] = None,
     ) -> BenchmarkResult:
         """Run the benchmark on all items.
 
@@ -371,6 +410,8 @@ class BaseBenchmark(ABC):
                 if any of them outputs <think> tags, thinking is switched on
                 and every question answered so far is re-run, so no
                 mixed-mode results remain.
+            max_tokens_override: Optional floor for each question's
+                max_tokens. Benchmark defaults are never lowered.
 
         Returns:
             BenchmarkResult with accuracy and per-question details.
@@ -398,7 +439,8 @@ class BaseBenchmark(ABC):
                 started = time.time()
                 try:
                     outcome = await self._eval_single(
-                        engine, items[idx], idx, sampling_kwargs, thinking
+                        engine, items[idx], idx, sampling_kwargs, thinking,
+                        max_tokens_override,
                     )
                 except Exception as exc:
                     done.put_nowait(exc)
@@ -497,6 +539,9 @@ class BaseBenchmark(ABC):
             question_results=ordered,
             category_scores=cat_scores,
             thinking_used=thinking_used,
+            max_tokens=self._question_max_tokens(
+                engine, thinking_used, max_tokens_override
+            ),
         )
 
     def _question_result(

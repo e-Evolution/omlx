@@ -63,10 +63,10 @@ def _routes(kind, tokens, topk, experts, seed):
     )
 
 
-def _problem(E, N, K, dtype, kind="skewed", tokens=100, topk=10, seed=7):
+def _problem(E, N, K, dtype, kind="skewed", tokens=100, topk=10, seed=7, bits=4):
     tokens, idx, rmap = _routes(kind, tokens, topk, E, seed)
     w = (mx.random.normal((E, N, K), key=mx.random.key(seed)) * 0.05).astype(dtype)
-    wq, s, b = mx.quantize(w, group_size=GROUP, bits=4, mode="affine")
+    wq, s, b = mx.quantize(w, group_size=GROUP, bits=bits, mode="affine")
     x = (mx.random.normal((tokens, 1, K), key=mx.random.key(seed + 1)) * 0.6).astype(
         dtype
     )
@@ -74,14 +74,14 @@ def _problem(E, N, K, dtype, kind="skewed", tokens=100, topk=10, seed=7):
     return x, wq, s, b, idx, rmap
 
 
-def _run(problem, **kw):
+def _run(problem, bits=4, **kw):
     x, wq, s, b, idx, rmap = problem
     return a8.sorted_gather_qmm_a8(
-        x, wq, s, b, idx, rmap, group_size=GROUP, bits=4, **kw
+        x, wq, s, b, idx, rmap, group_size=GROUP, bits=bits, **kw
     )
 
 
-def _contract_reference(problem):
+def _contract_reference(problem, bits=4):
     """The A8 contract in float32, independent of the kernel's addressing:
     ``Sa[m] * (Qa[m] @ dequantize(W)[e].T)`` with Stage A's own ``Qa``/``Sa``.
     Equal to ``Sa * sum_g (Sw_g * acc_g + Bw_g * Ra_g)`` up to float32 order."""
@@ -93,7 +93,7 @@ def _contract_reference(problem):
     qa, sa, _ = fast.oq_a8_quantize(x, 0)
     qa = qa.reshape(qa.shape[0], -1)  # [T, 1, K] -> [T, K]
     wd = mx.dequantize(
-        wq, s.astype(mx.float32), b.astype(mx.float32), group_size=GROUP, bits=4
+        wq, s.astype(mx.float32), b.astype(mx.float32), group_size=GROUP, bits=bits
     )
     qa_f = qa.astype(mx.float32)
     idx_np = np.array(idx)
@@ -180,11 +180,29 @@ def test_failed_canary_declines_to_a16(monkeypatch):
     assert _run(problem) is None
 
 
-def _v41_reference(x, gate, up, idx, rmap, bits, act, limit, rw, dequant=None):
+@needs_a8
+@pytest.mark.parametrize("bits", [6, 8])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("k_dim", [192, 2048])
+def test_q6_q8_match_the_contract(bits, dtype, k_dim):
+    problem = _problem(6, 128, k_dim, dtype, tokens=60, bits=bits)
+    plain = _run(problem, bits=bits)
+    assert plain is not None and plain.shape == (problem[4].shape[0], 1, 128)
+    _assert_close_to_contract(plain, _contract_reference(problem, bits=bits))
+    fused = _run(problem, bits=bits, swiglu=True)
+    gate, up = mx.split(plain, 2, axis=-1)
+    assert nax._bits_equal(fused, nax.reference_activation(up, gate))
+
+
+def _v41_reference(
+    x, gate, up, idx, rmap, bits, act, limit, rw, dequant=None, oai=None
+):
     """The DeepSeek V4.1 A8 contract in float32: Stage A codes times their row
     or GS64 scales, against the dequantized experts, then the clamped,
     route-weighted SwiGLU (or the plain projection when ``up`` is None).
-    ``dequant`` maps a packed operand to float weights (default: affine)."""
+    ``dequant`` maps a packed operand to float weights (default: affine).
+    ``oai`` = ``(alpha, beta, (gate scales, up scales))`` is the MiniMax
+    SwiGLU-OAI instead."""
     qa, sa, _ = quant_fast.oq_a8_quantize(x, act)
     tokens, k_dim = x.shape[0], x.shape[-1]
     scale = sa.reshape(tokens, -1, 1) if act else sa.reshape(tokens, 1, 1)
@@ -213,9 +231,14 @@ def _v41_reference(x, gate, up, idx, rmap, bits, act, limit, rw, dequant=None):
 
     if up is None:
         return project(gate)
-    g = np.minimum(project(gate), limit)
-    u = np.clip(project(up), -limit, limit)
-    return g / (1 + np.exp(-g)) * u * np.array(rw)[:, None]
+    g, u = project(gate), project(up)
+    if oai is None:
+        g, u = np.minimum(g, limit), np.clip(u, -limit, limit)
+        return g / (1 + np.exp(-g)) * u * np.array(rw)[:, None]
+    alpha, beta, (gs, us) = oai
+    g = np.minimum(g * np.array(gs)[np.array(idx)][:, None], limit)
+    u = np.clip(u * np.array(us)[np.array(idx)][:, None], -limit, limit)
+    return g / (1 + np.exp(-alpha * g)) * (u + beta)
 
 
 @needs_a8
@@ -350,6 +373,59 @@ def test_mx_formats_match_the_contract(fmt, group_scales, swiglu, bm):
     _assert_close_to_contract(out, ref)
 
 
+@needs_a8
+@pytest.mark.parametrize("bits", [2, 3])
+def test_swiglu_oai_matches_the_contract(bits):
+    """The MiniMax M3 epilogue: gate and up times their expert's scale,
+    clamped, then gate * sigmoid(alpha * gate) * (up + beta)."""
+    tokens, idx, rmap = _routes("partial_tiles", 100, TOPK, E, 3)
+    x = (mx.random.normal((tokens, 1, H), key=mx.random.key(5)) * 0.6).astype(
+        mx.bfloat16
+    )
+    w = mx.random.normal((2, E, INTER, H), key=mx.random.key(11)) * 0.05
+    gate, up = (mx.quantize(w[i].astype(mx.bfloat16), bits=bits) for i in (0, 1))
+    scales = tuple(mx.random.uniform(0.5, 2.0, (2, E), key=mx.random.key(14)))
+    out = a8.sorted_gather_qmm_a8(
+        x,
+        *gate,
+        idx,
+        rmap,
+        group_size=GROUP,
+        bits=bits,
+        up=up,
+        swiglu=True,
+        swiglu_limit=1.0,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+        expert_scales=scales,
+    )
+    assert out is not None
+    oai = (1.702, 1.0, scales)
+    _assert_close_to_contract(
+        out, _v41_reference(x, gate, up, idx, rmap, bits, 0, 1.0, None, oai=oai)
+    )
+
+
+@needs_a8
+def test_mx_staging_holds_384_scale_groups():
+    """K = 12288 (the MiniMax M3 dense MLP down in MXFP8) stages 64 rows x 384
+    E8M0 scales in threadgroup memory."""
+    k_dim = 12288
+    assert k_dim // 32 == a8._STAGE_MAX_MX_GROUPS
+    tokens, idx, rmap = _routes("uniform", 40, 2, E, 3)
+    x = (mx.random.normal((tokens, 1, k_dim), key=mx.random.key(5)) * 0.6).astype(
+        mx.bfloat16
+    )
+    w = _mx_operand(a8._FMT_INT8, 11, 64, k_dim)
+    out = a8.sorted_gather_qmm_a8_mx(
+        x, *w, idx, rmap, fmt=a8._FMT_INT8, group_scales=True
+    )
+    assert out is not None
+    dequant = _mx_dequantize(a8._FMT_INT8)
+    ref = _v41_reference(x, w, None, idx, rmap, None, 1, 0.0, None, dequant=dequant)
+    _assert_close_to_contract(out, ref)
+
+
 def _operands(bits=4, group=64, dtype=mx.bfloat16, transposed_metadata=False):
     E, N, K, M = 4, 128, 256, 16
     x = mx.zeros((M, 1, K), dtype=dtype)
@@ -361,7 +437,7 @@ def _operands(bits=4, group=64, dtype=mx.bfloat16, transposed_metadata=False):
     return x, w, s, s, idx, rmap
 
 
-@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("bits", [2, 3, 4, 6, 8])
 def test_supports_accepts_affine_gs64_checkpoint_layout(bits):
     x, w, s, b, idx, rmap = _operands(bits=bits)
     assert a8.supports(x, w, s, b, idx, 64, bits, "affine", rmap)
@@ -370,7 +446,7 @@ def test_supports_accepts_affine_gs64_checkpoint_layout(bits):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"bits": 8},  # Q8
+        {"bits": 5},
         {"group": 32},  # GS32
         {"dtype": mx.float32},  # unsupported dtype
         {"transposed_metadata": True},  # [E, G, N], not the checkpoint layout
@@ -470,10 +546,11 @@ def _relative_error(a, b):
 
 
 @needs_a8
-def test_eligible_prefill_runs_the_a8_kernel_in_switch_glu_call(monkeypatch):
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_eligible_prefill_runs_the_a8_kernel_in_switch_glu_call(bits, monkeypatch):
     """Below 1024 tokens the hook is ``SwitchGLU.__call__``."""
     gate_up._ensure_call_patch()
-    sw = _tagged(_switch_glu())
+    sw = _tagged(_switch_glu(bits=bits))
     x, ind = _inputs(1, 200)
     spy = _Spy(monkeypatch)
     out = sw(x, ind)
@@ -498,10 +575,11 @@ def _weighted_sum(y, inv_order, scores):
 
 
 @needs_a8
-def test_eligible_prefill_runs_the_a8_kernel_in_weighted_sum_path(monkeypatch):
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_eligible_prefill_runs_the_a8_kernel_in_weighted_sum_path(bits, monkeypatch):
     """From 1024 tokens the weighted-sum patch bypasses ``SwitchGLU.__call__``
     and has to reach the kernel by itself."""
-    sw = _tagged(_switch_glu())
+    sw = _tagged(_switch_glu(bits=bits))
     x, ind = _inputs(1, 1200)
     scores = mx.softmax(mx.random.normal(ind.shape, key=mx.random.key(9)), axis=-1)
     spy = _Spy(monkeypatch)
@@ -575,7 +653,7 @@ def test_model_min_tokens_can_raise_the_floor_but_not_lower_it(monkeypatch):
 
 
 @needs_a8
-@pytest.mark.parametrize("bits,group_size", [(8, 64), (4, 32)])
+@pytest.mark.parametrize("bits,group_size", [(5, 64), (4, 32)])
 def test_unsupported_quantization_keeps_a16(bits, group_size, monkeypatch):
     gate_up._ensure_call_patch()
     sw = _tagged(_switch_glu(bits=bits, group_size=group_size))

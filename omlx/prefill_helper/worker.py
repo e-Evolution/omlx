@@ -29,6 +29,8 @@ import mlx.core as mx
 import numpy as np
 
 from .. import __version__
+from ..exceptions import is_metal_out_of_memory
+from ..utils.model_loading import cast_bf16_params_to_fp16
 from . import wire
 from .adapter import Capture
 from .adapters import adapter_for
@@ -37,6 +39,10 @@ from .lending import active_lending, active_marker_path
 WINDOW = wire.WINDOW
 _KEEP_WARM_SECONDS = 0.5
 READY_PREFIX = "OMLX_PREFILL_HELPER_READY "
+
+
+class _OutOfMemoryError(RuntimeError):
+    """A job's caches outgrew the helper's share of GPU memory."""
 
 
 @dataclass
@@ -210,9 +216,10 @@ class HelperServer:
                 cache = self.lm.make_cache()
                 self._run_chunks(session, job, cache)
         except Exception as error:  # reported to the host, which prefills locally
-            session.outbox.put(
-                ({"op": "error", "job_id": job.job_id, "error": repr(error)}, None)
-            )
+            meta = {"op": "error", "job_id": job.job_id, "error": repr(error)}
+            if isinstance(error, _OutOfMemoryError) or is_metal_out_of_memory(error):
+                meta["out_of_memory"] = True
+            session.outbox.put((meta, None))
         finally:
             session.by_id.pop(job.job_id, None)
             del cache
@@ -248,7 +255,7 @@ class HelperServer:
                 boundary.update({f"cap.{i}": v for i, v in capture.out.items()})
             elapsed = time.perf_counter() - began
             if self.memory_limit and mx.get_active_memory() > self.memory_limit:
-                raise RuntimeError(
+                raise _OutOfMemoryError(
                     "the helper Mac has no GPU memory left for this prompt"
                 )
             arrays = {f"b:{n}": wire.to_host(v) for n, v in boundary.items()}
@@ -330,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warm-tokens", type=int, default=8192)
     parser.add_argument("--host-name", default="")
     parser.add_argument("--a8-min-tokens", type=int)
+    parser.add_argument("--activation-fp16", action="store_true")
     args = parser.parse_args(argv)
     # The session token arrives on stdin so it never shows up in ps.
     token = sys.stdin.readline().strip().encode()
@@ -348,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
     mx.set_cache_limit(int(info["memory_size"]))
     mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
     lm = adapter.load_first(args.model, args.layers, args.a8_min_tokens)
+    if args.activation_fp16:
+        cast_bf16_params_to_fp16(lm)
 
     began = time.perf_counter()
     warm = np.arange(args.warm_tokens, dtype=np.int32) % 1000 + 3

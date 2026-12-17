@@ -99,7 +99,7 @@ def _patch_vlm_outer_model_load_weights() -> None:
     if getattr(cls, "_omlx_mtp_norm_repair_patched", False):
         return
 
-    original_load_weights = cls.load_weights
+    own_load_weights = cls.__dict__.get("load_weights")
 
     def load_weights(self, weights, strict=True):
         from ..mlx_lm_mtp.norm_repair import repair_legacy_head_norms
@@ -109,7 +109,9 @@ def _patch_vlm_outer_model_load_weights() -> None:
             weights, _ = repair_legacy_head_norms(weights)
         except Exception:
             logger.warning("MTP head-norm repair failed", exc_info=True)
-        return original_load_weights(self, weights, strict=strict)
+        if own_load_weights is not None:
+            return own_load_weights(self, weights, strict=strict)
+        return super(cls, self).load_weights(weights, strict=strict)
 
     cls.load_weights = load_weights
     cls._omlx_mtp_norm_repair_patched = True
@@ -249,8 +251,16 @@ def _register_mtp_classes_for_vlm(q35_lang: Any) -> None:
                 cache = [None] * len(self.layers)
 
             mask = create_attention_mask(fused, cache[0] if cache else None)
+            # mlx-vlm builds a single (3, 1, L) row from an int cache offset, but
+            # its fused MRoPE kernel reads one row per batch row.
+            offset = getattr(cache[0], "offset", 0) if cache else 0
+            position_ids = None
+            if isinstance(offset, int):
+                batch, length = fused.shape[:2]
+                positions = mx.arange(offset, offset + length)
+                position_ids = mx.broadcast_to(positions, (3, batch, length))
             for layer, c in zip(self.layers, cache):
-                fused = layer(fused, mask, c)
+                fused = layer(fused, mask, c, position_ids)
 
             return self.norm(fused)
 

@@ -3,9 +3,11 @@
 
 Covers the plain sorted gather, the gate/up variant with the SwiGLU in its
 epilogue (``sorted_gather_qmm_swiglu``, routed through
-``m5_gather_qmm.fused_gate_up_activation``) and its row-mapped form that
-reads token rows in place (``moe_routes.sort_routes``). Every variant must be
-bit-identical to the path it replaces and fall back to it when unsupported.
+``m5_gather_qmm.fused_gate_up_activation``), its row-mapped form that
+reads token rows in place (``moe_routes.sort_routes``) and the split gate/up
+form with MiniMax's scaled SwiGLU-OAI (``sorted_gather_qmm_swiglu_oai``).
+Every variant must be bit-identical to the path it replaces and fall back to
+it when unsupported.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import pytest
 
 import omlx.patches.m5_gather_qmm as patch_mod
 import omlx.patches.m5_gather_qmm_nax as nax
+from omlx.patches import mlx_vlm_minimax_m3_compat as minimax_compat
 from omlx.patches import moe_gate_up_fusion as fusion
 from omlx.patches.m5_gather_qmm import apply_m5_gather_qmm_workaround
 from omlx.patches.moe_routes import sort_routes
@@ -127,6 +130,12 @@ def test_supports_gating():
     assert nax.supports(x.astype(mx.float16), w4, s64.astype(mx.float16),
                         s64.astype(mx.float16), idx, 64, 4, "affine")
     assert nax.supports(x, w4, s32u8, None, idx, 32, 4, "mxfp4")
+    s16u8 = mx.zeros((E, N, K // 16), dtype=mx.uint8)
+    assert nax.supports(x, w4, s16u8, None, idx, 16, 4, "nvfp4")
+    w5 = mx.zeros((E, N, K * 5 // 32), dtype=mx.uint32)
+    assert nax.supports(x, w5, s64, s64, idx, 64, 5, "affine")
+    w6 = mx.zeros((E, N, K * 6 // 32), dtype=mx.uint32)
+    assert nax.supports(x, w6, s64, s64, idx, 64, 6, "affine")
     w8 = mx.zeros((E, N, K // 4), dtype=mx.uint32)
     assert nax.supports(x, w8, s64, s64, idx, 64, 8, "affine")
 
@@ -138,8 +147,7 @@ def test_supports_gating():
     w3 = mx.zeros((E, N, K * 3 // 32), dtype=mx.uint32)
     assert not nax.supports(x, w3, s64, s64, idx, 64, 3, "affine")
     assert not nax.supports(x, w4, s32u8, None, idx, 32, 4, "nvfp4")
-    s16 = mx.zeros((E, N, K // 16), dtype=mx.uint8)
-    assert not nax.supports(x, w4, s16, None, idx, 16, 4, "mxfp4")
+    assert not nax.supports(x, w4, s16u8, None, idx, 16, 4, "mxfp4")
     # Layout: 2-D rows, rows per index != 1, int32 indices, too few rows.
     assert not nax.supports(x.reshape(M, K), w4, s64, s64, idx, 64, 4, "affine")
     x2 = mx.zeros((M // 2, 2, K), dtype=mx.bfloat16)
@@ -169,11 +177,15 @@ _ALIGNED = [
     ("affine", 4, 64, mx.bfloat16),
     ("affine", 4, 32, mx.bfloat16),
     ("affine", 4, 128, mx.bfloat16),
+    ("affine", 5, 64, mx.bfloat16),
+    ("affine", 6, 64, mx.bfloat16),
     ("affine", 8, 64, mx.bfloat16),
     ("affine", 8, 32, mx.float16),
     ("affine", 4, 64, mx.float16),
     ("mxfp4", 4, 32, mx.bfloat16),
     ("mxfp4", 4, 32, mx.float16),
+    ("nvfp4", 4, 16, mx.bfloat16),
+    ("mxfp8", 8, 32, mx.bfloat16),
 ]
 
 
@@ -226,7 +238,26 @@ def test_bit_identical_to_stock_sorted_kernel(mode, bits, gs, dtype, plan, K):
 
 
 @needs_nax
-@pytest.mark.parametrize("mode,gs", [("affine", 64), ("mxfp4", 32)])
+@pytest.mark.parametrize("bits", [2, 3, 4])
+@pytest.mark.parametrize("plan", _PLANS[:6], ids=_plan_id)
+def test_oqh_row_scales_match_fp32_reference(bits, plan):
+    E, N, K = len(_COUNTS), 128, 256
+    wq, _, _, _ = _quantized(E, N, K, "affine", bits, 64, mx.bfloat16)
+    rscale = mx.random.uniform(0.01, 0.05, (E, N), key=mx.random.key(3))
+    rscale = rscale.astype(mx.bfloat16)
+    x, idx = _rows(_COUNTS, K, mx.bfloat16)
+    out = _nax(x, wq, rscale, None, idx, "oqh", bits, 64, plan)
+    ones = mx.ones((E, N, K // 64), dtype=mx.bfloat16)
+    center = -((2**bits - 1) / 2)
+    codes = mx.dequantize(wq, ones, ones * center, group_size=64, bits=bits)
+    wd = rscale[..., None].astype(mx.float32) * codes.astype(mx.float32)
+    ref = _fp32_ref(x, wd.astype(mx.bfloat16), idx)
+    err = mx.abs(out.astype(mx.float32) - ref)
+    assert (err <= mx.abs(ref) / 128 + 1e-3).all().item()
+
+
+@needs_nax
+@pytest.mark.parametrize("mode,gs", [("affine", 64), ("mxfp4", 32), ("nvfp4", 16)])
 @pytest.mark.parametrize("skew", [0.0, 1.2])
 def test_routed_rows_match_stock(mode, gs, skew):
     """SwitchGLU routing (uniform and skewed, empty experts) at MoE shapes."""
@@ -243,7 +274,13 @@ def test_routed_rows_match_stock(mode, gs, skew):
 @needs_nax
 @pytest.mark.parametrize(
     "mode,bits,dtype",
-    [("affine", 4, mx.bfloat16), ("affine", 8, mx.float16), ("mxfp4", 4, mx.bfloat16)],
+    [
+        ("affine", 4, mx.bfloat16),
+        ("affine", 6, mx.bfloat16),
+        ("affine", 8, mx.float16),
+        ("mxfp4", 4, mx.bfloat16),
+        ("mxfp8", 8, mx.bfloat16),
+    ],
 )
 @pytest.mark.parametrize("K", [32, 96, 544])
 def test_ragged_k_matches_fp32_reference(mode, bits, dtype, K, forced_plan):
@@ -493,6 +530,7 @@ def test_self_test_passes_for_supported_instantiations(plan):
         (mx.float16, "affine", 8, 64, False, True),
         (mx.bfloat16, "mxfp4", 4, 32, True, True),
         (mx.bfloat16, "mxfp4", 4, 32, False, False),
+        (mx.bfloat16, "nvfp4", 4, 16, True, True),
     ]:
         if plan.sched == DB and not (key[4] and key[5]):
             continue  # db runs aligned shapes only (seg covers the rest)
@@ -508,8 +546,11 @@ def test_self_test_passes_for_supported_instantiations(plan):
 _EPI_FORMATS = [
     ("affine", 4, 64, mx.bfloat16),  # GLM-5.3, Qwen3.8
     ("mxfp4", 4, 32, mx.bfloat16),  # MiMo-V2.6
+    ("mxfp8", 8, 32, mx.bfloat16),  # Qwen4-35B-A3B-FP8
     ("affine", 4, 32, mx.bfloat16),
+    ("affine", 6, 64, mx.bfloat16),
     ("affine", 8, 64, mx.float16),
+    ("nvfp4", 4, 16, mx.bfloat16),
 ]
 # Every pinned plan on the main format, the other formats on the automatic
 # plan. Each runtime instantiation also runs its own canary.
@@ -577,15 +618,21 @@ def epilogue_calls(monkeypatch):
 
 @pytest.fixture
 def launches(monkeypatch):
-    """Records, per epilogue launch, whether it read rows through a map."""
     calls = []
-    real = nax._launch
+    real_launch = nax._launch
+    real_checked = nax._checked
+
+    def check_without_recording(key, test):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax, "_launch", real_launch)
+            return real_checked(key, test)
 
     def spy(*args, **kwargs):
         if kwargs.get("epi"):
             calls.append(kwargs.get("row_map") is not None)
-        return real(*args, **kwargs)
+        return real_launch(*args, **kwargs)
 
+    monkeypatch.setattr(nax, "_checked", check_without_recording)
     monkeypatch.setattr(nax, "_launch", spy)
     return calls
 
@@ -716,6 +763,18 @@ def test_reference_activation_matches_the_model_activations():
             lang.Glm5NextClampedSwiGLU(limit)(x_up, x_gate),
             nax.reference_activation(x_up, x_gate, limit),
             f"limit={limit}",
+        )
+    minimax_compat.apply_mlx_vlm_minimax_m3_compat_patch()
+    minimax = importlib.import_module("mlx_vlm.models.minimax_m3_vl.language")
+    up_scale, gate_scale = mx.random.uniform(
+        0.5, 2.0, (2, 3000, 1, 1), key=mx.random.key(4)
+    )
+    for consts in _OAI:
+        args = (x_up, x_gate, up_scale, gate_scale, *consts)
+        _assert_bitwise(
+            minimax._scaled_swiglu_oai(*args),
+            nax._ref_scaled_swiglu_oai(*args),
+            f"oai={consts}",
         )
 
 
@@ -874,19 +933,22 @@ def test_row_map_bit_identical_to_materialised_rows(case):
 
 
 @needs_nax
-@pytest.mark.parametrize("mode,gs,limit", [("affine", 64, 10.0), ("mxfp4", 32, None)])
+@pytest.mark.parametrize(
+    "mode,bits,gs,limit",
+    [("affine", 4, 64, 10.0), ("mxfp4", 4, 32, None), ("mxfp8", 8, 32, None)],
+)
 @pytest.mark.parametrize("tokens,top_k,E", [(300, 8, 16), (1100, 10, 64)])
-def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
+def test_row_map_of_routed_tokens(mode, bits, gs, limit, tokens, top_k, E):
     """SwitchGLU routing through sort_routes, default plans."""
     K, n = 256, 64
-    wq, scales, biases, _ = _quantized(E, 2 * n, K, mode, 4, gs, mx.bfloat16)
+    wq, scales, biases, _ = _quantized(E, 2 * n, K, mode, bits, gs, mx.bfloat16)
     scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(tokens))
     inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
     h = (mx.random.normal((1, tokens, K), key=mx.random.key(1)) * 4.0).astype(
         mx.bfloat16
     )
     x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
-    kw = dict(group_size=gs, bits=4, mode=mode, limit=limit)
+    kw = dict(group_size=gs, bits=bits, mode=mode, limit=limit)
     got = nax.sorted_gather_qmm_swiglu(
         x_tok, wq, scales, biases, idx, row_map=row_map, **kw
     )
@@ -895,7 +957,28 @@ def test_row_map_of_routed_tokens(mode, gs, limit, tokens, top_k, E):
     _assert_bitwise(got, ref)
 
 
-@pytest.mark.parametrize("tokens", [50, 400])  # 600 and 4800 routes
+@needs_nax
+@pytest.mark.parametrize(
+    "mode,bits,gs", [("affine", 4, 64), ("nvfp4", 4, 16), ("mxfp8", 8, 32)]
+)
+@pytest.mark.parametrize("tokens,top_k,E", [(300, 8, 16), (2048, 8, 128)])
+def test_plain_row_map_of_routed_tokens(mode, bits, gs, tokens, top_k, E):
+    K, N = 256, 128
+    wq, scales, biases, _ = _quantized(E, N, K, mode, bits, gs, mx.bfloat16)
+    scores = mx.random.uniform(shape=(1, tokens, E), key=mx.random.key(tokens))
+    inds = mx.argpartition(-scores, kth=top_k - 1, axis=-1)[..., :top_k]
+    h = (mx.random.normal((1, tokens, K), key=mx.random.key(1)) * 4.0).astype(
+        mx.bfloat16
+    )
+    x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
+    kw = dict(group_size=gs, bits=bits, mode=mode)
+    got = nax.sorted_gather_qmm(x_tok, wq, scales, biases, idx, row_map=row_map, **kw)
+    ref = nax.sorted_gather_qmm(x_tok[row_map], wq, scales, biases, idx, **kw)
+    assert got is not None and ref is not None
+    _assert_bitwise(got, ref)
+
+
+@pytest.mark.parametrize("tokens", [50, 400])
 def test_sort_routes_matches_mlx_lm_gather_sort(tokens):
     from mlx_lm.models.switch_layers import _gather_sort
 
@@ -957,9 +1040,7 @@ def test_failed_row_map_self_test_falls_back(monkeypatch, installed, launches):
     got = patch_mod.fused_gate_up_activation(
         proj, x, idx, SwiGLU(), token_rows=(x_tok, row_map)
     )
-    # declined map -> the copy (earlier launches: the unmapped canaries,
-    # re-run after the verdict cache reset)
-    assert launches[-1] is False and True not in launches
+    assert launches == [False]
     _assert_bitwise(got, ref)
 
 
@@ -967,6 +1048,7 @@ def test_failed_row_map_self_test_falls_back(monkeypatch, installed, launches):
 def test_fused_gate_up_activation_reads_token_rows(installed, launches, monkeypatch):
     from omlx.patches.glm_moe_dsa.switch_layers import SwiGLU
 
+    monkeypatch.setattr(nax, "_verified", {})
     proj, h, inds = _dsa_problem()
     x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
     x = x_tok[row_map]
@@ -991,6 +1073,87 @@ def test_fused_gate_up_activation_reads_token_rows(installed, launches, monkeypa
     assert launches == [True, False, False, False]
     _assert_bitwise(off, ref)
     _assert_bitwise(bad, ref)
+
+
+# ---------------------------------------------------------------------------
+# Split gate/up with the scaled SwiGLU-OAI (sorted_gather_qmm_swiglu_oai)
+# ---------------------------------------------------------------------------
+
+# MiniMax M3.1's constants, and a clip bound that is not a bf16 value.
+_OAI = [(1.702, 7.0, 1.0), (1.3, 7.3, 0.5)]
+
+
+def _oai_problem(mode, gs, K, n=128):
+    """Separate gate and up FP4 operands with per-expert scales, wide rows."""
+    E = len(_COUNTS)
+    gate = _quantized(E, n, K, mode, 4, gs, mx.bfloat16, seed=3)[:2]
+    up = _quantized(E, n, K, mode, 4, gs, mx.bfloat16, seed=4)[:2]
+    scales = tuple(mx.random.uniform(0.5, 2.0, (2, E), key=mx.random.key(6)))
+    x, idx = _wide_rows(_COUNTS, K, mx.bfloat16)
+    return gate, up, scales, x, idx
+
+
+def _oai_unfused(x, gate, up, scales, idx, mode, gs, consts, plan=None):
+    kw = dict(group_size=gs, bits=4, mode=mode, plan=plan)
+    x_gate = nax.sorted_gather_qmm(x, *gate, None, idx, **kw)
+    x_up = nax.sorted_gather_qmm(x, *up, None, idx, **kw)
+    gate_scale, up_scale = (s[idx][:, None, None] for s in scales)
+    return nax._ref_scaled_swiglu_oai(x_up, x_gate, up_scale, gate_scale, *consts)
+
+
+def _oai_fused(x, gate, up, scales, idx, mode, gs, consts, plan=None, row_map=None):
+    alpha, limit, beta = consts
+    return nax.sorted_gather_qmm_swiglu_oai(
+        x, gate, up, idx, group_size=gs, bits=4, mode=mode, alpha=alpha,
+        limit=limit, beta=beta, expert_scales=scales, plan=plan, row_map=row_map,
+    )
+
+
+@needs_nax
+@pytest.mark.parametrize("mode,gs", [("nvfp4", 16), ("mxfp4", 32)])
+@pytest.mark.parametrize(
+    "plan", [None] + _PLANS, ids=lambda p: _plan_id(p) if p else "auto"
+)
+def test_split_swiglu_oai_bit_identical_to_unfused(mode, gs, plan):
+    """Aligned K, a 64-deep tail after 128-deep steps and a ragged K, read
+    from the sorted rows and through a row map."""
+    for K in (256, 320, 96):
+        gate, up, scales, x, idx = _oai_problem(mode, gs, K)
+        M = int(idx.shape[0])
+        T = M // 3 + 1
+        x_tok, row_map = _token_rows(T, K, mx.bfloat16), _row_map(M, T)
+        for consts in _OAI:
+            args = (gate, up, scales, idx, mode, gs, consts, plan)
+            got = _oai_fused(x, *args)
+            assert got is not None and got.shape == (M, 1, 128)
+            _assert_bitwise(got, _oai_unfused(x, *args), f"K={K} {consts}")
+            mapped = _oai_fused(x_tok, *args, row_map=row_map)
+            assert mapped is not None
+            _assert_bitwise(
+                mapped, _oai_unfused(x_tok[row_map], *args), f"K={K} {consts} map"
+            )
+
+
+def test_split_swiglu_oai_unsupported_calls_return_none():
+    E, K, M, n = 4, 128, 64, 64
+    x = mx.zeros((M, 1, K), dtype=mx.bfloat16)
+    idx = mx.zeros((M,), dtype=mx.uint32)
+    ones = mx.ones((E,))
+
+    def call(mode="nvfp4", gs=16, n_up=n, scales=(ones, ones)):
+        def operand(rows):
+            w = mx.zeros((E, rows, K // 8), dtype=mx.uint32)
+            return w, mx.zeros((E, rows, K // gs), dtype=mx.uint8)
+
+        return nax.sorted_gather_qmm_swiglu_oai(
+            x, operand(n), operand(n_up), idx, group_size=gs, bits=4, mode=mode,
+            alpha=1.702, limit=7.0, beta=1.0, expert_scales=scales, verify=False,
+        )
+
+    # Affine operands, mismatched gate and up, a scale per row.
+    assert call(mode="affine", gs=64) is None
+    assert call(n_up=2 * n) is None
+    assert call(scales=(ones, mx.ones((M,)))) is None
 
 
 # ---------------------------------------------------------------------------

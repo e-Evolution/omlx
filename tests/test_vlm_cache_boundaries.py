@@ -13,7 +13,15 @@ from omlx.engine.vlm import VLMBatchedEngine, _audio_feature_cache_key_ranges
 from omlx.utils.image import compute_image_hash
 
 
-def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_5"):
+def prepare_case(
+    full,
+    prefixes,
+    *,
+    grid=None,
+    spans=None,
+    counts=(1, 1),
+    model_type="qwen3_5",
+):
     engine = VLMBatchedEngine(model_name="boundary-test")
     engine._processor = MagicMock()
     engine._processor.image_processor.merge_size = 2
@@ -21,6 +29,7 @@ def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_
         len(messages)
     )
     engine._vlm_model = MagicMock()
+    engine._vlm_model.__contains__.return_value = True
     engine._vlm_model.config.model_type = model_type
     engine._vlm_model.config.image_token_id = 99
     engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
@@ -40,6 +49,8 @@ def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_
         data = {"input_ids": mx.array([ids]), "pixel_values": mx.zeros((1, 1))}
         if grid is not None and index == len(messages):
             data["image_grid_thw"] = mx.array(grid)
+        if spans is not None and index == len(messages):
+            data["image_spans"] = spans
         return data
 
     with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare) as mocked:
@@ -69,6 +80,32 @@ def reused_tokens(tokens, ranges_a, ranges_b, hash_a, hash_b):
     return table.num_tokens if table else 0
 
 
+def test_prompt_only_messages_are_used_as_the_prompt():
+    """Prompt-only VLM formats have no chat template; the rendered string is it."""
+    engine = VLMBatchedEngine(model_name="prompt-only-test")
+    engine._processor = MagicMock()
+    engine._processor.image_token = "<image>"
+    engine._processor.apply_chat_template.side_effect = AssertionError(
+        "prompt-only formats must not run a chat template"
+    )
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.config.model_type = "paligemma"
+    engine._vision_cache = None
+    engine._format_messages_for_vlm_template = MagicMock(
+        return_value=(["<image>describe"], [])
+    )
+    images = [Image.new("RGB", (4, 4), (1, 0, 0))]
+
+    with patch("mlx_vlm.utils.prepare_inputs") as prepare_inputs:
+        prepare_inputs.return_value = {
+            "input_ids": mx.array([[1, 2]]),
+            "pixel_values": mx.zeros((1, 1)),
+        }
+        engine._prepare_vision_inputs([{"role": "user", "content": "x"}], images)
+
+    assert prepare_inputs.call_args.kwargs["prompts"] == ["<image>describe"]
+
+
 @pytest.mark.parametrize("first_prefix_len", [10, 60])
 def test_grid_boundaries_ignore_rerendered_reasoning(first_prefix_len):
     full = [1] * 4 + [99] * 4 + [2] * 4 + [99] * 4 + [3] * 4
@@ -88,6 +125,24 @@ def test_grid_boundaries_ignore_rerendered_reasoning(first_prefix_len):
     assert reused_tokens(tokens, ranges, later, whole_hash, "later") == 12
     assert reused_tokens(tokens, ranges, ranges, whole_hash, whole_hash) == 20
     assert ranges[0][1] == compute_image_hash(images[:1])
+
+
+def test_deepseek_v41_spans_avoid_prefix_processor_calls():
+    full = [1] * 4 + [99] * 8 + [2] * 4 + [99] * 4 + [3] * 4
+    spans = [(4, 4), (8, 4), (16, 4)]
+    result, images, calls = prepare_case(
+        full,
+        {1: full[:4], 3: full[:16]},
+        spans=spans,
+        counts=(2, 1),
+        model_type="deepseek_v41",
+    )
+    assert calls == 1
+    assert result[4] == 4
+    assert result[5] == [
+        (4, compute_image_hash(images[:2])),
+        (16, compute_image_hash(images)),
+    ]
 
 
 def test_adjacent_images_and_multiple_images_per_turn():
@@ -141,6 +196,19 @@ def test_grid_boundaries_at_block_edges(text_prefix, patch_grid):
     assert result[4] == text_prefix
     assert result[5][0][0] == text_prefix
     assert calls == 1
+
+
+def test_qwen4_exp_image_keys_skip_kv_without_hw_mrope():
+    """0.8.0/0.8.1 keyed Qwen4 image KV (no h/w MRoPE axes) by the plain image
+    hash: only the text before the image may be reused."""
+    full = [1] * 4 + [99] * 4 + [2] * 8
+    result, images, _ = prepare_case(
+        full, {1: [7] * 100}, counts=(1,), grid=[[1, 4, 4]], model_type="qwen4_exp"
+    )
+    tokens, _, _, whole_hash, _, ranges = result
+    old_hash = compute_image_hash(images)
+    old = [(start, old_hash) for start, _ in ranges]
+    assert reused_tokens(tokens, old, ranges, old_hash, whole_hash) == 4
 
 
 def test_generic_receding_boundary_salts_with_all_images():
@@ -272,3 +340,51 @@ def test_unmatched_audio_runs_key_from_first_audio_token_or_start(audio_token_id
     )
     assert [start for start, _ in ranges] == [1 if audio_token_id else 0]
     assert ranges[0][1] != other[0][1]
+
+
+def prepare_sound_clips_case(ids, clips):
+    # Nemotron-3 Nano Omni's processor exposes raw waveforms as
+    # ``sound_clips`` (issue #5122).
+    engine = VLMBatchedEngine(model_name="sound-clip-boundary-test")
+    engine._processor = MagicMock()
+    engine._processor.apply_chat_template.return_value = "prompt"
+    engine._vlm_model = MagicMock()
+    engine._vlm_model.config.model_type = "gemma4"
+    engine._vlm_model.config.sound_context_token_id = AUDIO
+    engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
+        inputs_embeds=mx.zeros((1, len(ids), 1))
+    )
+    engine._vision_cache = None
+    messages = [{"role": "user", "content": "text"}]
+    engine._format_messages_for_vlm_template = MagicMock(return_value=(messages, []))
+
+    def prepare(processor, images=None, prompts=None, **kwargs):
+        return {"input_ids": mx.array([ids]), "sound_clips": clips}
+
+    with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare):
+        return engine._prepare_vision_inputs(
+            messages, [], audio=[(c, c.size) for c in clips]
+        )
+
+
+def test_equal_length_sound_clips_do_not_share_cached_blocks():
+    # Both clips tokenize identically: placeholders depend only on length.
+    ids = [1] * 4 + [AUDIO] * 4 + [2] * 4
+    a = prepare_sound_clips_case(ids, [mx.zeros((16000,))])
+    b = prepare_sound_clips_case(ids, [mx.ones((16000,))])
+    assert a[4] == b[4] == 4
+    assert [start for start, _ in a[5]] == [4]
+    assert reused_tokens(ids, a[5], b[5], a[3], b[3]) == 4
+    assert reused_tokens(ids, a[5], a[5], a[3], a[3]) == 12
+
+
+def test_mixed_length_sound_clips_key_each_run():
+    # The short row is right-padded to the long one; masking must trim
+    # it back so each run keys on its own clip only.
+    ids = [1] * 4 + [AUDIO] * 2 + [2] * 4 + [AUDIO] * 3 + [3] * 4
+    short, long = mx.ones((8000,)), mx.zeros((16000,))
+    a = prepare_sound_clips_case(ids, [short, long])
+    assert [start for start, _ in a[5]] == [4, 10]
+    # The padded short row hashes as the same clip sent alone.
+    solo = prepare_sound_clips_case([1] * 4 + [AUDIO] * 2 + [3] * 4, [short])
+    assert a[5][0] == solo[5][0]

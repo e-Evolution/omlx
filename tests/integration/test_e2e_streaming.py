@@ -8,12 +8,16 @@ using mock AsyncIterator without loading actual models.
 
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import pytest
 
+from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import BaseEngine
+from omlx.server import stream_responses_api
+from omlx.server_metrics import ServerMetrics
 
 
 @dataclass
@@ -40,7 +44,7 @@ class MockTokenizer:
         self.eos_token_id = 2
         self.tool_parser = None
 
-    def encode(self, text: str) -> List[int]:
+    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
         return [100 + i for i, _ in enumerate(text.split())]
 
     def decode(self, tokens: List[int], skip_special_tokens: bool = True) -> str:
@@ -3990,6 +3994,41 @@ class TestStreamingHelperFunctions:
         assert caplog.text.count("Unclosed tool-call envelope at end of stream") == 1
 
     @pytest.mark.asyncio
+    async def test_responses_tool_only_stream_records_timing(self, monkeypatch):
+        metrics = ServerMetrics()
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        ticks = iter([100.0, 102.0])
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: next(ticks))
+        engine = MockBaseEngine()
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    new_text="",
+                    first_token_at=100.5,
+                    completion_tokens=1,
+                    finished=True,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        {"id": "call_1", "name": "read_file", "arguments": "{}"}
+                    ],
+                )
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+
+        async for _ in stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            store_response=False,
+        ):
+            pass
+
+        assert metrics.total_requests == 1
+        assert metrics.total_prefill_duration == 0.5
+        assert metrics.total_generation_duration == 1.5
+
+    @pytest.mark.asyncio
     async def test_stream_responses_api_recovers_unclosed_paired_envelope(self, caplog):
         """Responses deltas and terminal text should agree after recovery."""
         from omlx.api.responses_models import ResponsesRequest
@@ -4325,6 +4364,7 @@ class TestK2OptionalToolGrammar:
         engine._model = None
         engine._grammar_compiler = None
         engine._grammar_compiler_init_attempted = False
+        engine._grammar_compiler_lock = threading.Lock()
         engine.tokenizer.has_tool_calling = True
         engine.tokenizer.tool_call_start = "<ifm|tool_calls>"
         engine.tokenizer.tool_call_end = "</ifm|tool_calls>"
@@ -4936,6 +4976,36 @@ async def test_qwen_closed_envelope_with_unclosed_parameter_never_emits_call():
     assert events[-1]["error"]["code"] == "invalid_tool_call"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("raw", ["", "All done."], ids=["no_text", "prose"])
+async def test_tool_calls_finish_without_calls_is_invalid(api, raw):
+    events = await _recovery_stream(raw, api, finish_reason="tool_calls")
+
+    assert _recovery_error_codes(events, api) == ["invalid_tool_call"]
+    assert _recovery_calls(events, api) == []
+    if api == "chat":
+        assert _chat_finish_reasons(events) == []
+    elif api == "anthropic":
+        assert not any(e.get("type") == "message_delta" for e in events)
+    else:
+        assert events[-1]["type"] == "response.failed"
+
+
+def test_nonstream_tool_calls_finish_without_calls_is_invalid(monkeypatch):
+    client = _nonstream_tool_call_client(
+        monkeypatch, "All done.", qwen_parser=False, finish_reason="tool_calls"
+    )
+    response = client.post(
+        "/v1/chat/completions",
+        json=_NONSTREAM_RECOVERY_REQUESTS["/v1/chat/completions"],
+    )
+    client.close()
+
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["code"] == "invalid_tool_call"
+
+
 # Prose that quotes the control marker. The filter withholds it to EOF, but
 # nothing here is a tool call payload.
 _RECOVERY_PROSE = (
@@ -5023,6 +5093,37 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "call",
+    [
+        "",
+        _RECOVERY_CALL,
+        '<tool_call>function_calls><invoke name="write"><parameter name="content">'
+        "hello</parameter></invoke></function_calls></tool_call>",
+    ],
+    ids=["prose_only", "then_call", "then_drifted_call"],
+)
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "It starts with `<function=...` and `<function=NAME>` names the tool. ",
+        "Wrap it in `<tool_call>` with `<function=NAME>` inside. ",
+        "Use <tool_call> to start. After <tool_call> write the function name. ",
+        "Calls open with <tool_call> and close with </tool_call> tags. ",
+    ],
+    ids=["function_tag", "tool_call_tag", "tool_call_tag_twice", "tag_pair"],
+)
+async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
+    events = await _recovery_stream(prose + call, api, chunk_size=chunk_size)
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == prose
+    assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize(
     "qwen_parser", [True, False], ids=["qwen3_coder", "no_qwen_parser"]
 )
@@ -5093,7 +5194,7 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
         ("<tool_call>", ""),
         (
             "The tag <tool_call> is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-            "The tag ",
+            "The tag <tool_call> is it. Now calling: ",
         ),
         (_RECOVERY_MALFORMED_CLOSED + " The tag <tool_call> is it. END", " The tag "),
         ('Saving now. <tool_call>write(content="hel', "Saving now. "),
@@ -5823,18 +5924,35 @@ async def test_stream_thinking_length_channels(api, with_tools):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(api):
-    text = "<think>Need the lookup tool."
+@pytest.mark.parametrize(
+    ("text", "finish_reason", "tool_calls"),
+    [
+        (
+            "<think>Need the lookup tool.",
+            "tool_calls",
+            [{"name": "lookup", "arguments": "{}"}],
+        ),
+        (
+            "<think>Need the lookup tool.<tool_call>\n<function=lookup>\n"
+            "</function>\n</tool_call>",
+            "stop",
+            None,
+        ),
+    ],
+)
+async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(
+    api, text, finish_reason, tool_calls
+):
     engine = MockBaseEngine()
     engine.set_stream_outputs(
         [
             MockGenerationOutput(
                 text=text,
                 new_text=text,
-                finish_reason="tool_calls",
+                finish_reason=finish_reason,
                 completion_tokens=8,
                 finished=True,
-                tool_calls=[{"name": "lookup", "arguments": "{}"}],
+                tool_calls=tool_calls,
             )
         ]
     )
